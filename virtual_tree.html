@@ -112,7 +112,7 @@
     <section class="controls panel">
       <div class="panel-title"><strong>Tree & community</strong><span class="online-dot" title="Scene ready"></span></div>
       <label class="field-label" for="githubOwner">GitHub username / organisation</label>
-      <input id="githubOwner" autocomplete="off" spellcheck="false" value="annrose2277-glitch" />
+      <input id="githubOwner" autocomplete="off" spellcheck="false" value="YOUR_GITHUB_USERNAME" />
       <label class="field-label" for="githubRepo">Repository</label>
       <input id="githubRepo" autocomplete="off" spellcheck="false" value="sleigh-the-code-submissions" />
       <button id="loadButton" class="primary full">Load participant decorations</button>
@@ -564,18 +564,7 @@
         const cone=new THREE.Mesh(new THREE.ConeGeometry(tier.r,tier.h,18,3),greens[tier.m]);
         cone.position.y=tier.y;cone.castShadow=true;cone.receiveShadow=true;treeGroup.add(cone);
       }
-      // Fine branch sprays soften the silhouette without adding any participant ornaments.
-      const twigMat=mat(0x1d4a30,1);
-      for(let level=0;level<5;level++) {
-        const y=1.2+level*.88, radius=2.05-level*.34;
-        for(let i=0;i<18;i++) {
-          const a=i/18*Math.PI*2+(level%2)*.13;
-          const length=radius*(.42+Math.random()*.12);
-          const tip=new THREE.Vector3(Math.cos(a)*radius,y,Math.sin(a)*radius);
-          const end=new THREE.Vector3(Math.cos(a)*(radius+length),y-.16-Math.random()*.12,Math.sin(a)*(radius+length));
-          addStrip(treeGroup,length,.024,tip.toArray(),end.toArray(),twigMat,5);
-        }
-      }
+      // Decorative twig sprays removed: participant ornaments now hang from their own threads.
       const base=new THREE.Mesh(new THREE.CylinderGeometry(.56,.68,.16,32),mat(0x453021,.8));base.position.y=.08;treeGroup.add(base);
       ornamentsRoot=new THREE.Group();treeGroup.add(ornamentsRoot);
     }
@@ -638,59 +627,52 @@
         const listUrl=`${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${SUBMISSIONS_PATH}`;
         const entries=await fetchGitHubJson(listUrl);
         if(!Array.isArray(entries)) throw new Error('The submissions path did not return a folder list.');
-        const folders=entries.filter(item=>item.type==='dir');
+        const folders=entries
+          .filter(item=>item.type==='dir')
+          .sort((a,b)=>a.name.localeCompare(b.name));
         if(!folders.length) {
           setStatus('The submissions folder is empty. Add one folder per participant to display their decorations.');
           updateCount(); return;
         }
         let loaded=0, failed=0;
+        const slotAssignments=getFolderSlotAssignments(folders);
         const tasks=folders.map(async folder=>{
           try {
             const files=await fetchGitHubJson(folder.url);
             if(!Array.isArray(files)) throw new Error('Folder contents could not be read.');
+
             const metaFile=files.find(f=>f.type==='file' && f.name.toLowerCase()==='metadata.json');
-            if(!metaFile?.download_url) {
-              throw new Error('metadata.json not found');
-            }
+            if(!metaFile || !metaFile.download_url) throw new Error('metadata.json is missing.');
+
+            // Raw file downloads use a plain GET (no GitHub API headers) to avoid CORS preflight.
             const metadata=await fetchRawJson(metaFile.download_url);
-            const creator=String(metadata.name || folder.name);
+            const creator=String(metadata.name || metadata.creator || metadata.author || metadata.username || folder.name);
             const assetName=String(metadata.asset || '').trim();
-            if(!assetName) {
-              throw new Error('Asset filename missing in metadata.json');
-            }
+            if(!assetName) throw new Error('The asset field is missing from metadata.json.');
+
             const assetFile=files.find(f=>f.type==='file' && f.name===assetName);
-            if(!assetFile?.download_url) {
-              throw new Error(`Asset ${assetName} not found in participant folder`);
-            }
+            if(!assetFile || !assetFile.download_url) throw new Error(`Asset ${assetName} was not found in this participant folder.`);
+
             const extension=assetName.split('.').pop().toLowerCase();
-            const declaredType=String(metadata.type || '').toUpperCase();
-            let kind;
-            if(declaredType==='3D' && extension==='glb') {
-              kind='3D';
-            } else if(declaredType==='2D' && extension==='png') {
-              kind='2D';
-            } else {
-              throw new Error(`Invalid type ${declaredType} for ${assetName}`);
-            }
+            const declaredType=String(metadata.type || '').trim().toUpperCase();
+            let kind='';
+            if(declaredType==='3D' && ['glb','gltf'].includes(extension)) kind='3D';
+            else if(declaredType==='2D' && ['png','jpg','jpeg','webp'].includes(extension)) kind='2D';
+            else throw new Error(`The metadata type ${declaredType || '(empty)'} does not match ${assetName}.`);
+
             const record={
-              creator,
-              kind,
-              metadata,
-              filename:assetName,
-              url:assetFile.download_url,
-              folder:folder.name
+              creator,kind,metadata,filename:assetName,
+              url:assetFile.download_url,folder:folder.name,
+              slotIndex:slotAssignments.get(folder.name)
             };
-            if(kind==='3D') {
-              await add3DDecoration(record);
-            } else {
-              await add2DDecoration(record);
-            }
+            if(kind==='3D') await add3DDecoration(record);
+            else await add2DDecoration(record);
             loaded++;
             updateCount();
           } catch(error) {
             failed++;
-            console.error('DECORATION LOADING ERROR:',folder.name,error);
-            setStatus(`Failed: ${folder.name} — ${error.message}`,true);
+            console.warn(`Could not load ${folder.name}:`,error);
+            setStatus(`Could not load ${folder.name}: ${error.message}`,true);
           }
         });
         await Promise.all(tasks);
@@ -717,13 +699,10 @@
       return response.json();
     }
 
-    // Fetch raw GitHub files WITHOUT custom API headers.
-    // This avoids unnecessary CORS preflight requests.
+    // Fetch raw.githubusercontent.com files with a simple GET and no custom headers.
     async function fetchRawJson(url) {
       const response=await fetch(url,{method:'GET',mode:'cors',cache:'no-store'});
-      if(!response.ok) {
-        throw new Error(`Metadata download failed: ${response.status}`);
-      }
+      if(!response.ok) throw new Error(`Raw file download failed: HTTP ${response.status}`);
       return response.json();
     }
 
@@ -744,6 +723,7 @@
       const gltf=await loader.loadAsync(record.url);
       const model=gltf.scene || gltf.scenes?.[0];
       if(!model) throw new Error('The GLB file does not contain a scene.');
+
       const wrapper=new THREE.Group();
       wrapper.add(model);
       let bounds=new THREE.Box3().setFromObject(wrapper);
@@ -752,19 +732,26 @@
       bounds=new THREE.Box3().setFromObject(wrapper);
       const size=bounds.getSize(new THREE.Vector3());
       const maxDim=Math.max(size.x,size.y,size.z,.001);
-      wrapper.scale.setScalar(.58/maxDim);
+      const modelScale=.58/maxDim;
+      wrapper.scale.setScalar(modelScale);
+
       wrapper.traverse(object=>{
         if(object.isMesh) {
-          object.castShadow=true;object.receiveShadow=true;
+          object.castShadow=true;
+          object.receiveShadow=true;
           if(Array.isArray(object.material)) object.material=object.material.map(m=>m.clone());
           else if(object.material) object.material=object.material.clone();
           object.userData.decorationOwner=wrapper;
           interactiveMeshes.push(object);
         }
       });
-      wrapper.userData={decoration:true,...record};
-      placeOnTree(wrapper);
-      ornamentsRoot.add(wrapper);
+
+      wrapper.userData={
+        decoration:true,
+        ...record,
+        displayHeight:size.y*modelScale
+      };
+      mountDecorationOnTree(wrapper,record);
     }
 
     async function add2DDecoration(record) {
@@ -775,29 +762,118 @@
       const height=.62, width=THREE.MathUtils.clamp(height*aspect,.34,.78);
       const material=new THREE.MeshBasicMaterial({map:texture,transparent:true,side:THREE.DoubleSide,depthWrite:false,toneMapped:false});
       const mesh=new THREE.Mesh(new THREE.PlaneGeometry(width,height),material);
-      placeOnTree(mesh);
-      mesh.userData={decoration:true,...record};
+      mesh.userData={decoration:true,...record,displayHeight:height};
       mesh.userData.decorationOwner=mesh;
       interactiveMeshes.push(mesh);
-      ornamentsRoot.add(mesh);
+      mountDecorationOnTree(mesh,record);
     }
 
-    function placeOnTree(object) {
-      const height=1.18+Math.random()*4.72;
-      const surfaceRadius=treeSurfaceRadius(height);
-      const angle=Math.random()*Math.PI*2;
-      const offset=object.userData.kind==='3D'?.25:.075;
-      const radius=surfaceRadius+offset;
-      object.position.set(Math.cos(angle)*radius,height,Math.sin(angle)*radius);
-      object.rotation.set(0,Math.PI/2-angle,0);
-      if(object.userData.kind==='3D') object.rotation.y+=Math.random()*Math.PI*2;
-      object.userData.baseY=height;
+    // Fixed attachment slots keep each participant's decoration in a repeatable place.
+    function buildDecorationSlots() {
+      const rows=[
+        {y:1.42,count:7},
+        {y:2.18,count:8},
+        {y:2.94,count:9},
+        {y:3.70,count:9},
+        {y:4.46,count:8},
+        {y:5.22,count:7}
+      ];
+      const slots=[];
+      rows.forEach((row,rowIndex)=>{
+        const phase=(rowIndex%2)*Math.PI/row.count;
+        const surfaceRadius=treeSurfaceRadius(row.y);
+        for(let i=0;i<row.count;i++) {
+          const angle=(i/row.count)*Math.PI*2+phase;
+          slots.push({y:row.y,angle,surfaceRadius});
+        }
+      });
+      return slots;
+    }
+
+    function hashFolderName(name) {
+      let hash=2166136261;
+      for(let i=0;i<name.length;i++) {
+        hash^=name.charCodeAt(i);
+        hash=Math.imul(hash,16777619);
+      }
+      return hash>>>0;
+    }
+
+    function getFolderSlotAssignments(folders) {
+      const slots=buildDecorationSlots();
+      if(folders.length>slots.length) {
+        throw new Error(`This tree has ${slots.length} permanent decoration slots. Add more slots before loading ${folders.length} participants.`);
+      }
+      const used=new Set();
+      const assignments=new Map();
+      [...folders].sort((a,b)=>a.name.localeCompare(b.name)).forEach(folder=>{
+        let slot=hashFolderName(folder.name)%slots.length;
+        let attempts=0;
+        while(used.has(slot) && attempts<slots.length) {
+          slot=(slot+1)%slots.length;
+          attempts++;
+        }
+        used.add(slot);
+        assignments.set(folder.name,slot);
+      });
+      return assignments;
+    }
+
+    function mountDecorationOnTree(object,record) {
+      const slots=buildDecorationSlots();
+      const slotIndex=Number.isInteger(record.slotIndex)?record.slotIndex:0;
+      const slot=slots[slotIndex%slots.length];
+      const offset=record.kind==='3D'?.24:.09;
+      const radius=slot.surfaceRadius+offset;
+      const x=Math.cos(slot.angle),z=Math.sin(slot.angle);
+
+      object.position.set(x*radius,slot.y,z*radius);
+      object.rotation.set(0,Math.PI/2-slot.angle,0);
+      object.userData.baseY=slot.y;
+
+      // The thread is created only after this participant's asset has loaded.
+      const itemHeight=object.userData.displayHeight || .62;
+      const thread=createHangingThread(slot,radius,itemHeight,offset);
+      const bundle=new THREE.Group();
+      bundle.userData.decorationBundle=true;
+      bundle.add(thread);
+      bundle.add(object);
+      ornamentsRoot.add(bundle);
+    }
+
+    function createHangingThread(slot,ornamentRadius,itemHeight,radialOffset) {
+      const x=Math.cos(slot.angle),z=Math.sin(slot.angle);
+      const itemTopY=slot.y+itemHeight*.48;
+      const start=new THREE.Vector3(
+        x*(slot.surfaceRadius+.025),
+        itemTopY+.24,
+        z*(slot.surfaceRadius+.025)
+      );
+      const end=new THREE.Vector3(
+        x*ornamentRadius,
+        itemTopY+.015,
+        z*ornamentRadius
+      );
+      const middle=start.clone().lerp(end,.52);
+      middle.y+=.025;
+      const curve=new THREE.CatmullRomCurve3([start,middle,end]);
+      const geometry=new THREE.TubeGeometry(curve,12,.008,5,false);
+      const material=new THREE.MeshStandardMaterial({
+        color:0xd2b879,
+        metalness:.48,
+        roughness:.48
+      });
+      const thread=new THREE.Mesh(geometry,material);
+      thread.castShadow=false;
+      thread.receiveShadow=false;
+      thread.userData.isHangingThread=true;
+      return thread;
     }
 
     function treeSurfaceRadius(y) {
       let radius=0;
       for(const tier of TREE_TIERS) {
-        const bottom=tier.y-tier.h/2, top=tier.y+tier.h/2;
+        const bottom=tier.y-tier.h/2,top=tier.y+tier.h/2;
         if(y>=bottom && y<=top) {
           const within=(y-bottom)/tier.h;
           radius=Math.max(radius,tier.r*(1-within));
@@ -844,34 +920,117 @@
       } else {
         image.style.display='none';modelDiv.style.display='block';
         $('inspectTip').textContent='Drag to rotate · scroll to zoom';
-        createViewer(object);
+        createViewer(data);
       }
     }
 
-    function createViewer(original) {
+    async function createViewer(data) {
       destroyViewer();
       const host=$('modelViewer');
-      const width=Math.max(1,host.clientWidth),height=Math.max(1,host.clientHeight);
-      const viewScene=new THREE.Scene();viewScene.background=new THREE.Color(0x18231d);
-      const viewCamera=new THREE.PerspectiveCamera(42,width/height,.01,100);viewCamera.position.set(0,.15,2.0);
-      viewerRenderer=new THREE.WebGLRenderer({antialias:true,alpha:false,powerPreference:'high-performance'});
-      viewerRenderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.8));viewerRenderer.setSize(width,height);
-      viewerRenderer.outputColorSpace=THREE.SRGBColorSpace;viewerRenderer.toneMapping=THREE.ACESFilmicToneMapping;viewerRenderer.toneMappingExposure=1.15;
-      host.appendChild(viewerRenderer.domElement);
-      viewScene.add(new THREE.HemisphereLight(0xe3f0e6,0x354033,2.0));
-      const key=new THREE.DirectionalLight(0xffe2b3,2.3);key.position.set(3,4,4);viewScene.add(key);
-      const fill=new THREE.DirectionalLight(0xa8c5dc,1.0);fill.position.set(-3,1,-3);viewScene.add(fill);
-      const clone=original.clone(true);clone.position.set(0,0,0);clone.rotation.set(0,0,0);viewScene.add(clone);
-      const bounds=new THREE.Box3().setFromObject(clone);const center=bounds.getCenter(new THREE.Vector3());clone.position.sub(center);
-      const size=bounds.getSize(new THREE.Vector3());const maxDim=Math.max(size.x,size.y,size.z,.1);
-      const distance=maxDim*2.3;viewCamera.position.set(distance*.7,distance*.45,distance*1.45);
-      viewerControls=new OrbitControls(viewCamera,viewerRenderer.domElement);viewerControls.target.set(0,0,0);viewerControls.enableDamping=true;viewerControls.minDistance=maxDim*.8;viewerControls.maxDistance=maxDim*7;viewerControls.update();
-      const render=()=>{if(!viewerRenderer)return;viewerFrame=requestAnimationFrame(render);viewerControls?.update();viewerRenderer.render(viewScene,viewCamera);};render();
-      if('ResizeObserver' in window) {
-        viewerResizeObserver=new ResizeObserver(()=>{
-          if(!viewerRenderer)return;const w=Math.max(1,host.clientWidth),h=Math.max(1,host.clientHeight);
-          viewerCameraAspect(viewCamera,w,h);viewerRenderer.setSize(w,h);
-        });viewerResizeObserver.observe(host);
+      host.innerHTML='';
+      $('inspectTip').textContent='Loading 3D preview…';
+
+      try {
+        // Load a fresh copy of the original GLB instead of cloning its tree-positioned instance.
+        const loader=new GLTFLoader();
+        const gltf=await loader.loadAsync(data.url);
+        const model=gltf.scene || gltf.scenes?.[0];
+        if(!model) throw new Error('The GLB file contains no previewable scene.');
+
+        const viewScene=new THREE.Scene();
+        viewScene.background=new THREE.Color(0x18231d);
+
+        const previewRoot=new THREE.Group();
+        previewRoot.add(model);
+        previewRoot.updateMatrixWorld(true);
+
+        const bounds=new THREE.Box3().setFromObject(previewRoot);
+        if(bounds.isEmpty()) throw new Error('The GLB model has no visible geometry.');
+        const center=bounds.getCenter(new THREE.Vector3());
+        model.position.sub(center);
+        previewRoot.updateMatrixWorld(true);
+
+        const centeredBounds=new THREE.Box3().setFromObject(previewRoot);
+        const size=centeredBounds.getSize(new THREE.Vector3());
+        const maxDim=Math.max(size.x,size.y,size.z);
+        if(!Number.isFinite(maxDim) || maxDim<0.0001) {
+          throw new Error('The GLB model has invalid dimensions.');
+        }
+
+        // Normalize every model to approximately two viewer units high/wide.
+        previewRoot.scale.setScalar(2.0/maxDim);
+        previewRoot.updateMatrixWorld(true);
+        previewRoot.traverse(object=>{
+          if(object.isMesh) {
+            object.visible=true;
+            object.frustumCulled=false;
+            if(object.material) {
+              const materials=Array.isArray(object.material)?object.material:[object.material];
+              materials.forEach(material=>{
+                material.side=THREE.DoubleSide;
+                material.needsUpdate=true;
+              });
+            }
+          }
+        });
+        viewScene.add(previewRoot);
+
+        const width=Math.max(1,host.clientWidth);
+        const height=Math.max(1,host.clientHeight);
+        const fov=35;
+        const viewCamera=new THREE.PerspectiveCamera(fov,width/height,.01,100);
+        const fitDistance=2.0/(2*Math.tan(THREE.MathUtils.degToRad(fov/2)))*1.65;
+        viewCamera.position.set(fitDistance*.24,fitDistance*.12,fitDistance);
+        viewCamera.lookAt(0,0,0);
+
+        viewerRenderer=new THREE.WebGLRenderer({antialias:true,alpha:false,powerPreference:'high-performance'});
+        viewerRenderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.8));
+        viewerRenderer.setSize(width,height);
+        viewerRenderer.outputColorSpace=THREE.SRGBColorSpace;
+        viewerRenderer.toneMapping=THREE.ACESFilmicToneMapping;
+        viewerRenderer.toneMappingExposure=1.25;
+        host.appendChild(viewerRenderer.domElement);
+
+        viewScene.add(new THREE.HemisphereLight(0xffffff,0x52604f,2.4));
+        const key=new THREE.DirectionalLight(0xffe2b3,3.2);
+        key.position.set(4,6,7);
+        viewScene.add(key);
+        const fill=new THREE.DirectionalLight(0xb9d6ff,2.0);
+        fill.position.set(-5,2,-4);
+        viewScene.add(fill);
+        const front=new THREE.DirectionalLight(0xffffff,1.4);
+        front.position.set(0,1,8);
+        viewScene.add(front);
+
+        viewerControls=new OrbitControls(viewCamera,viewerRenderer.domElement);
+        viewerControls.target.set(0,0,0);
+        viewerControls.enableDamping=true;
+        viewerControls.dampingFactor=.06;
+        viewerControls.minDistance=fitDistance*.45;
+        viewerControls.maxDistance=fitDistance*4;
+        viewerControls.update();
+
+        const render=()=>{
+          if(!viewerRenderer)return;
+          viewerFrame=requestAnimationFrame(render);
+          viewerControls?.update();
+          viewerRenderer.render(viewScene,viewCamera);
+        };
+        render();
+
+        if('ResizeObserver' in window) {
+          viewerResizeObserver=new ResizeObserver(()=>{
+            if(!viewerRenderer)return;
+            const w=Math.max(1,host.clientWidth),h=Math.max(1,host.clientHeight);
+            viewerCameraAspect(viewCamera,w,h);
+            viewerRenderer.setSize(w,h);
+          });
+          viewerResizeObserver.observe(host);
+        }
+        $('inspectTip').textContent='Drag to rotate · scroll to zoom';
+      } catch(error) {
+        console.error('3D preview failed:',error);
+        $('inspectTip').textContent=`Could not display 3D preview: ${error.message}`;
       }
     }
     function viewerCameraAspect(viewCamera,w,h){viewCamera.aspect=w/h;viewCamera.updateProjectionMatrix();}
